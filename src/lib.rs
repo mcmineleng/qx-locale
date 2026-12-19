@@ -409,9 +409,6 @@ pub mod codec {
     }
 
     /// 读取一个 MessagePack str，返回拥有的 String。
-    /// 之所以不用 `rmp::decode::read_str`：它需要外部传入缓冲区且返回 &str（生命周期/缓冲麻烦），
-    /// 这里用 `read_str_len` 拿长度后直接从切片切出并校验 UTF-8，返回一个 String，
-    /// 同时避免对 &str 调用不稳定的 `str::as_str`。
     fn read_str(cur: &mut &[u8]) -> Result<String> {
         let len = rmp::decode::read_str_len(cur).map_err(mp_err)? as usize;
         if cur.len() < len {
@@ -815,12 +812,7 @@ mod snapshot {
         pub fn new() -> Self { Global { snap: RwLock::new(Arc::new(Snapshot::initial())) } }
         /// 读：克隆 Arc（廉价、无锁热路径）。
         pub fn read(&self) -> Arc<Snapshot> { self.snap.read().unwrap().clone() }
-        /// 写：make_mut 触发 COW。
-        pub fn write(&self) -> std::sync::Arc<Snapshot> {
-            let mut g = self.snap.write().unwrap();
-            Arc::make_mut(&mut g);
-            g.clone()
-        }
+        /// 写：make_mut 触发 COW，返回更新后的 Arc 克隆。
         pub fn update<R>(&self, f: impl FnOnce(&mut Snapshot) -> R) -> R {
             let mut g = self.snap.write().unwrap();
             let m = Arc::make_mut(&mut g);
@@ -946,12 +938,218 @@ mod runtime {
         Ok(())
     }
 
+    // ---------- 查找上下文：避免每次 get_text 都克隆整个 Snapshot ----------
+
+    /// 加载来源：决定了按需加载时是写回全局还是写回线程局部。
+    enum Loader<'a> {
+        /// 全局路径：需要按需加载时走 global().update()。
+        Global,
+        /// 线程局部路径：持有 TLS 的可变借用，直接 Arc::make_mut。
+        Thread(&'a mut Arc<Snapshot>),
+    }
+
+    /// 只在只读快照上执行的查找/展开核心。
+    /// 若中途需要按需加载文件，则先返回一个 `NeedLoad(locale, domain)` 标记，
+    /// 由外层加载后重试，从而避免在只读借用上做可变操作。
+    fn try_lookup_readonly(
+        snap: &Snapshot,
+        cur: &str,
+        domain: &str,
+        key: &str,
+        vars: &HashMap<String, String>,
+    ) -> std::result::Result<String, LookupOutcome> {
+        match resolve_segments_readonly(snap, cur, domain, key, &mut Vec::new()) {
+            Ok(Some(segs)) => {
+                match expand_segments_readonly(snap, domain, cur, &segs, vars, &mut Vec::new(), &mut 0) {
+                    Ok(s) => std::result::Result::Ok(s),
+                    Err(o) => std::result::Result::Err(o),
+                }
+            }
+            Ok(None) => std::result::Result::Err(LookupOutcome::NotFound(format!("{domain}:{key} (locale={cur})"))),
+            Err(o) => std::result::Result::Err(o),
+        }
+    }
+
+    /// 只读查找的中间结果：要么命中、要么需要触发一次按需加载、要么确定缺失/出错。
+    enum LookupOutcome {
+        /// 需要先加载 (locale, domain) 再重试。
+        NeedLoad(String, String),
+        /// 已确定整条链都找不到（或遇到非加载类错误）。
+        NotFound(String),
+        /// 其它错误（非法 locale/key 等）。
+        Err(Error),
+    }
+
+    impl From<Error> for LookupOutcome {
+        fn from(e: Error) -> Self { LookupOutcome::Err(e) }
+    }
+
+    impl From<LookupOutcome> for Error {
+        fn from(o: LookupOutcome) -> Self {
+            match o {
+                LookupOutcome::NeedLoad(_, _) => Error::Other("internal: unresolved load request".into()),
+                LookupOutcome::NotFound(s) => Error::KeyNotFound(s),
+                LookupOutcome::Err(e) => e,
+            }
+        }
+    }
+
+    /// 只读查找：返回 Ok(Some(segs)) 命中，Ok(None) 未命中，Err(NeedLoad) 需要加载。
+    fn resolve_segments_readonly(
+        snap: &Snapshot,
+        cur: &str,
+        domain: &str,
+        key: &str,
+        _stack: &mut Vec<String>,
+    ) -> std::result::Result<Option<Vec<Segment>>, LookupOutcome> {
+        // 1) 当前 locale
+        match lookup_locale_readonly(snap, cur, domain, key)? {
+            Lookup::Hit(s) => return Ok(Some(s)),
+            Lookup::NeedLoad(loc) => return Err(LookupOutcome::NeedLoad(loc, domain.to_string())),
+            Lookup::Miss => {}
+        }
+        // 2) fallback 链
+        let chain = build_fallback_chain(cur, &snap.fallback_order);
+        for loc in chain {
+            match lookup_locale_readonly(snap, &loc, domain, key)? {
+                Lookup::Hit(s) => return Ok(Some(s)),
+                Lookup::NeedLoad(l) => return Err(LookupOutcome::NeedLoad(l, domain.to_string())),
+                Lookup::Miss => {}
+            }
+        }
+        // 3) C 兜底
+        if cur != "c" {
+            match lookup_locale_readonly(snap, "c", domain, key)? {
+                Lookup::Hit(s) => return Ok(Some(s)),
+                Lookup::NeedLoad(l) => return Err(LookupOutcome::NeedLoad(l, domain.to_string())),
+                Lookup::Miss => {}
+            }
+        }
+        Ok(None)
+    }
+
+    enum Lookup {
+        Hit(Vec<Segment>),
+        NeedLoad(String),
+        Miss,
+    }
+
+    /// 在只读快照上查单个 locale：内存命中、内存无但未尝试过文件则请求加载、否则未命中。
+    fn lookup_locale_readonly(
+        snap: &Snapshot,
+        locale: &str,
+        domain: &str,
+        key: &str,
+    ) -> std::result::Result<Lookup, LookupOutcome> {
+        if let Some(t) = snap.tables.get(locale) {
+            if let Some(segs) = t.get(key) {
+                return Ok(Lookup::Hit(segs.clone()));
+            }
+        }
+        if !snap.loaded_files.contains(&(locale.to_string(), domain.to_string())) {
+            return Ok(Lookup::NeedLoad(locale.to_string()));
+        }
+        Ok(Lookup::Miss)
+    }
+
+    /// 只读展开段列表。若遇到需要按需加载的 locale 引用，则冒泡 NeedLoad。
+    fn expand_segments_readonly(
+        snap: &Snapshot,
+        domain: &str,
+        cur_locale: &str,
+        segs: &[Segment],
+        vars: &HashMap<String, String>,
+        stack: &mut Vec<String>,
+        depth: &mut usize,
+    ) -> std::result::Result<String, LookupOutcome> {
+        let mut out = String::new();
+        for s in segs {
+            match s {
+                Segment::Literal(t) => out.push_str(t),
+                Segment::Var(name) => {
+                    let val = vars.get(name).ok_or_else(|| LookupOutcome::Err(Error::Other(format!("undefined var: {name}"))))?;
+                    let sub_segs = super::segment::scan(val).map_err(LookupOutcome::Err)?;
+                    *depth += 1;
+                    if *depth > MAX_EXPAND_DEPTH {
+                        return Err(LookupOutcome::Err(Error::ExpandCycle(format!("max expand depth exceeded at var {name}"))));
+                    }
+                    let expanded = expand_segments_readonly(snap, domain, cur_locale, &sub_segs, vars, stack, depth)?;
+                    out.push_str(&expanded);
+                    *depth -= 1;
+                }
+                Segment::LocaleRef(ref_key) => {
+                    if stack.contains(ref_key) {
+                        let mut c = stack.clone(); c.push(ref_key.clone());
+                        return Err(LookupOutcome::Err(Error::ExpandCycle(c.join(" -> "))));
+                    }
+                    let resolved = match resolve_segments_readonly(snap, cur_locale, domain, ref_key, &mut Vec::new())? {
+                        Some(s) => s,
+                        None => return Err(LookupOutcome::NotFound(format!("{domain}:{ref_key} (locale={cur_locale})"))),
+                    };
+                    stack.push(ref_key.clone());
+                    *depth += 1;
+                    if *depth > MAX_EXPAND_DEPTH {
+                        return Err(LookupOutcome::Err(Error::ExpandCycle(format!("max expand depth exceeded at locale ref {ref_key}"))));
+                    }
+                    let expanded = expand_segments_readonly(snap, domain, cur_locale, &resolved, vars, stack, depth)?;
+                    out.push_str(&expanded);
+                    *depth -= 1;
+                    stack.pop();
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// 全局 get_text：基于 Arc 只读查找；只在需要按需加载时才获取写锁。
     pub fn get_text(key: &str, domain: Option<&str>, locale: Option<&str>, vars: &HashMap<String, String>) -> Result<String> {
-        // 克隆出一份本地可变的 Snapshot 值：Arc<Snapshot> 无 DerefMut，不能直接当 &mut 借。
-        // 按需加载的缓存写回由 lookup_locale 内部走 global().update() 完成，这里只作工作副本。
+        if key.is_empty() { return Err(Error::InvalidKey(key.to_string())); }
         let arc = global().read();
-        let mut snap: Snapshot = (*arc).clone();
-        get_text_with(&mut snap, key, domain, locale, vars, false)
+        let domain = domain.unwrap_or(&arc.domain).to_string();
+        if domain.is_empty() { return Err(Error::InvalidDomain(domain)); }
+        let cur = match locale {
+            Some(l) => normalize::normalize_loose(l)?,
+            None => arc.locale.clone(),
+        };
+
+        // 最多重试若干轮：每轮要么命中，要么加载一个 (locale, domain) 后重试。
+        for _ in 0..64 {
+            match try_lookup_readonly(&arc, &cur, &domain, key, vars) {
+                Ok(s) => return Ok(s),
+                Err(LookupOutcome::NeedLoad(loc, dom)) => {
+                    global().update(|s| { let _ = snapshot::load_from_files(s, &loc, &dom); });
+                    // 重新取最新快照（Arc 廉价），继续循环
+                    let new_arc = global().read();
+                    return finish_with_arc(new_arc, &cur, &domain, key, vars);
+                }
+                Err(LookupOutcome::NotFound(s)) => return Err(Error::KeyNotFound(s)),
+                Err(LookupOutcome::Err(e)) => return Err(e),
+            }
+        }
+        Err(Error::Other("too many on-demand loads".into()))
+    }
+
+    /// 加载后继续查找（仍可能需要再加载，故递归/迭代混合；这里复用同一循环语义）。
+    fn finish_with_arc(
+        arc: Arc<Snapshot>,
+        cur: &str,
+        domain: &str,
+        key: &str,
+        vars: &HashMap<String, String>,
+    ) -> Result<String> {
+        let mut arc = arc;
+        for _ in 0..64 {
+            match try_lookup_readonly(&arc, cur, domain, key, vars) {
+                Ok(s) => return Ok(s),
+                Err(LookupOutcome::NeedLoad(loc, dom)) => {
+                    global().update(|s| { let _ = snapshot::load_from_files(s, &loc, &dom); });
+                    arc = global().read();
+                }
+                Err(LookupOutcome::NotFound(s)) => return Err(Error::KeyNotFound(s)),
+                Err(LookupOutcome::Err(e)) => return Err(e),
+            }
+        }
+        Err(Error::Other("too many on-demand loads".into()))
     }
 
     // ---------- 线程局部 API ----------
@@ -998,12 +1196,44 @@ mod runtime {
         let loc = normalize::normalize_loose(locale)?;
         load_bytes_inner(&loc, domain, bytes, false)
     }
+
+    /// 线程局部 get_text：不再整体克隆 Snapshot；只读查找，按需加载时在 TLS 内 make_mut。
     pub fn thread_get_text(key: &str, domain: Option<&str>, locale: Option<&str>, vars: &HashMap<String, String>) -> Result<String> {
-        let mut snap = TLS.with(|c| {
+        if key.is_empty() { return Err(Error::InvalidKey(key.to_string())); }
+
+        // 先取只读 Arc 克隆（廉价，仅引用计数+1），释放 TLS 借用后再做可能的重活。
+        let arc0: Arc<Snapshot> = TLS.with(|c| {
             let b = c.borrow();
-            b.as_ref().ok_or(Error::ThreadNotEnabled).map(|a| a.as_ref().clone())
+            b.as_ref().cloned().ok_or(Error::ThreadNotEnabled)
         })?;
-        get_text_with(&mut snap, key, domain, locale, vars, true)
+
+        let domain = domain.unwrap_or(&arc0.domain).to_string();
+        if domain.is_empty() { return Err(Error::InvalidDomain(domain)); }
+        let cur = match locale {
+            Some(l) => normalize::normalize_loose(l)?,
+            None => arc0.locale.clone(),
+        };
+
+        let mut arc = arc0;
+        for _ in 0..64 {
+            match try_lookup_readonly(&arc, &cur, &domain, key, vars) {
+                Ok(s) => return Ok(s),
+                Err(LookupOutcome::NeedLoad(loc, dom)) => {
+                    // 在 TLS 内原地 make_mut 加载（避免克隆整个表）
+                    TLS.with(|c| -> Result<()> {
+                        let mut b = c.borrow_mut();
+                        let snap = b.as_mut().ok_or(Error::ThreadNotEnabled)?;
+                        let m = Arc::make_mut(snap);
+                        let _ = snapshot::load_from_files(m, &loc, &dom);
+                        arc = snap.clone();
+                        Ok(())
+                    })?;
+                }
+                Err(LookupOutcome::NotFound(s)) => return Err(Error::KeyNotFound(s)),
+                Err(LookupOutcome::Err(e)) => return Err(e),
+            }
+        }
+        Err(Error::Other("too many on-demand loads".into()))
     }
 
     fn tls_read<R>(f: impl FnOnce(&Snapshot) -> R) -> Result<R> {
@@ -1023,112 +1253,6 @@ mod runtime {
         })
     }
 
-    // ---------- 核心查找 ----------
-
-    /// 在快照上执行查找（全局或线程局部共用）。
-    /// is_thread 决定 load_from_files 作用于局部快照。
-    fn get_text_with(
-        snap: &mut Snapshot,
-        key: &str,
-        domain: Option<&str>,
-        locale: Option<&str>,
-        vars: &HashMap<String, String>,
-        is_thread: bool,
-    ) -> Result<String> {
-        if key.is_empty() { return Err(Error::InvalidKey(key.to_string())); }
-        let domain = domain.unwrap_or(&snap.domain).to_string();
-        if domain.is_empty() { return Err(Error::InvalidDomain(domain)); }
-        let cur = match locale {
-            Some(l) => normalize::normalize_loose(l)?,
-            None => snap.locale.clone(),
-        };
-
-        // 解析段列表：当前 locale -> fallback 链 -> C 兜底
-        let segs = resolve_segments(snap, &cur, &domain, key, is_thread)?;
-        // 展开为最终字符串
-        let mut stack = Vec::new();
-        let mut depth = 0;
-        expand_segments(snap, &domain, &cur, &segs, vars, &mut stack, &mut depth, is_thread)
-    }
-
-    /// 沿查找链定位 key 的段列表。
-    fn resolve_segments(
-        snap: &mut Snapshot,
-        cur: &str,
-        domain: &str,
-        key: &str,
-        is_thread: bool,
-    ) -> Result<Vec<Segment>> {
-        // 1) 当前 locale：先内存后文件
-        if let Some(s) = lookup_locale(snap, cur, domain, key, is_thread)? {
-            return Ok(s);
-        }
-        // 2) alias：递归解到真实 locale（编码期已展开实体文件，运行期仍保留查找）
-        let target = resolve_alias_chain(snap, cur);
-        if target != cur {
-            if let Some(s) = lookup_locale(snap, &target, domain, key, is_thread)? {
-                return Ok(s);
-            }
-        }
-        // 3) fallback：自定义 order 或默认层级回退
-        let chain = build_fallback_chain(cur, &snap.fallback_order);
-        for loc in chain {
-            if let Some(s) = lookup_locale(snap, &loc, domain, key, is_thread)? {
-                return Ok(s);
-            }
-        }
-        // 4) C 兜底
-        if cur != "c" {
-            if let Some(s) = lookup_locale(snap, "c", domain, key, is_thread)? {
-                return Ok(s);
-            }
-        }
-        Err(Error::KeyNotFound(format!("{domain}:{key} (locale={cur})")))
-    }
-
-    /// 单个 locale 内查找：先内存，后按需从文件加载。
-    fn lookup_locale(
-        snap: &mut Snapshot,
-        locale: &str,
-        domain: &str,
-        key: &str,
-        is_thread: bool,
-    ) -> Result<Option<Vec<Segment>>> {
-        // 内存
-        if let Some(t) = snap.tables.get(locale) {
-            if let Some(segs) = t.get(key) {
-                return Ok(Some(segs.clone()));
-            }
-        }
-        // 按需从文件加载（加载后缓存进内存）
-        if !snap.loaded_files.contains(&(locale.to_string(), domain.to_string())) {
-            if is_thread {
-                // 作用于线程局部快照
-                snapshot::load_from_files(snap, locale, domain)?;
-            } else {
-                // 作用于全局
-                global().update(|s| { let _ = snapshot::load_from_files(s, locale, domain); });
-                // 重新读回最新 Arc
-                *snap = global().read().as_ref().clone();
-            }
-            if let Some(t) = snap.tables.get(locale) {
-                if let Some(segs) = t.get(key) {
-                    return Ok(Some(segs.clone()));
-                }
-            }
-        }
-        Ok(None)
-    }
-
-    /// 解析 alias 链（运行期保留的别名查找）。alias 目标即真实 locale。
-    fn resolve_alias_chain(snap: &Snapshot, cur: &str) -> String {
-        // 运行期没有完整 alias 表（已展开为实体文件），这里仅基于文件存在性做最小推断：
-        // 若 cur 的实体表/文件不存在但存在其“去地区”形态，交由 fallback 处理。
-        // 故此处直接返回 cur，别名解析主要靠实体文件 + fallback。
-        let _ = snap;
-        cur.to_string()
-    }
-
     /// 构造 fallback 链（不含 C 兜底，C 在调用处单独处理）。
     fn build_fallback_chain(cur: &str, order: &Option<Vec<String>>) -> Vec<String> {
         if let Some(o) = order {
@@ -1144,57 +1268,6 @@ mod runtime {
         }
         chain
     }
-
-    /// 展开段列表为字符串，处理 ${var} 与 ${locale} 递归，防动态环。
-    fn expand_segments(
-        snap: &mut Snapshot,
-        domain: &str,
-        cur_locale: &str,
-        segs: &[Segment],
-        vars: &HashMap<String, String>,
-        stack: &mut Vec<String>,
-        depth: &mut usize,
-        is_thread: bool,
-    ) -> Result<String> {
-        let mut out = String::new();
-        for s in segs {
-            match s {
-                Segment::Literal(t) => out.push_str(t),
-                Segment::Var(name) => {
-                    let val = vars.get(name).ok_or_else(|| Error::Other(format!("undefined var: {name}")))?;
-                    // var 值可能带回活占位符，继续展开
-                    let sub_segs = super::segment::scan(val)?;
-                    *depth += 1;
-                    if *depth > MAX_EXPAND_DEPTH {
-                        return Err(Error::ExpandCycle(format!("max expand depth exceeded at var {name}")));
-                    }
-                    let expanded = expand_segments(snap, domain, cur_locale, &sub_segs, vars, stack, depth, is_thread)?;
-                    out.push_str(&expanded);
-                    *depth -= 1;
-                }
-                Segment::LocaleRef(ref_key) => {
-                    if stack.contains(ref_key) {
-                        let mut c = stack.clone(); c.push(ref_key.clone());
-                        return Err(Error::ExpandCycle(c.join(" -> ")));
-                    }
-                    let resolved = resolve_segments(snap, cur_locale, domain, ref_key, is_thread)?;
-                    stack.push(ref_key.clone());
-                    *depth += 1;
-                    if *depth > MAX_EXPAND_DEPTH {
-                        return Err(Error::ExpandCycle(format!("max expand depth exceeded at locale ref {ref_key}")));
-                    }
-                    let expanded = expand_segments(snap, domain, cur_locale, &resolved, vars, stack, depth, is_thread)?;
-                    out.push_str(&expanded);
-                    *depth -= 1;
-                    stack.pop();
-                }
-            }
-        }
-        Ok(out)
-    }
-
-    /// 供 FFI 读取/清空全局（错误串等放在 ffi 层）。
-    pub fn global_snapshot() -> Arc<Snapshot> { global().read() }
 }
 
 // ===========================================================================
