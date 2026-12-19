@@ -940,14 +940,6 @@ mod runtime {
 
     // ---------- 查找上下文：避免每次 get_text 都克隆整个 Snapshot ----------
 
-    /// 加载来源：决定了按需加载时是写回全局还是写回线程局部。
-    enum Loader<'a> {
-        /// 全局路径：需要按需加载时走 global().update()。
-        Global,
-        /// 线程局部路径：持有 TLS 的可变借用，直接 Arc::make_mut。
-        Thread(&'a mut Arc<Snapshot>),
-    }
-
     /// 只在只读快照上执行的查找/展开核心。
     /// 若中途需要按需加载文件，则先返回一个 `NeedLoad(locale, domain)` 标记，
     /// 由外层加载后重试，从而避免在只读借用上做可变操作。
