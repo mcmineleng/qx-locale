@@ -1,0 +1,20 @@
+[package]
+name = "qx-locale"
+version = "0.1.0"
+edition = "2021"
+license = "LGPL-3.0-or-later"
+description = "轻量本地化(i18n)库：TOML 源 + MessagePack 二进制，提供 rlib 与 cdylib两种形态"
+readme = "README.md"
+repository = "https://github.com/mcmineleng/qx-locale"
+
+[lib]
+name = "qx_locale"
+crate-type = ["rlib", "cdylib"]
+
+[dependencies]
+toml = "0.8"
+rmp = "0.8"
+
+[profile.release]
+opt-level = 2
+lto = false
