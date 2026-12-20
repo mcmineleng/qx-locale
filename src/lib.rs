@@ -1376,15 +1376,16 @@ mod runtime {
     }
 
     /// 只读展开段列表。纯字面量命中零拷贝（返回 Cow::Borrowed）；含变量/引用才拼接。
-    fn expand_segments_readonly(
+    /// 返回的 `Cow` 借用自 `segs`（纯字面量单段快路径），故生命周期与 `segs` 绑定。
+    fn expand_segments_readonly<'a>(
         snap: &Snapshot,
         domain: &str,
         cur_locale: &str,
-        segs: &[Segment],
+        segs: &'a [Segment],
         vars: BorrowedVars<'_>,
         stack: &mut Vec<String>,
         depth: &mut usize,
-    ) -> std::result::Result<Cow<'_, str>, LookupOutcome> {
+    ) -> std::result::Result<Cow<'a, str>, LookupOutcome> {
         // 快路径：绝大多数条目是纯字面量，且常为单段 => 零拷贝直接借用。
         if is_static_literal(segs) {
             if let Some(t) = single_literal_text(segs) {
@@ -1597,7 +1598,7 @@ mod runtime {
     }
 
     /// 批量执行：对 order 中每个 key 复用单条查找核心（含按需加载重试）。
-    /// `thread_local=true` 走线程局部视图（需已 enable）。
+    /// `thread_local_mode=true` 走线程局部视图（需已 enable）。
     ///
     /// **部分成功语义**：单个 key 查找失败（NotFound / 展开环 / 未定义变量等局部错误）
     /// 不中断整批——成功的进 `map`，失败的进 `errors`（key -> 错误描述），
@@ -1607,7 +1608,7 @@ mod runtime {
         order: Vec<String>,
         domain: Option<&str>,
         locale: Option<&str>,
-        global: &HashMap<String, String>,
+        global_vars: &HashMap<String, String>,
         per_key: &HashMap<String, HashMap<String, String>>,
         thread_local_mode: bool,
     ) -> Result<crate::batch::BatchResult> {
@@ -1628,7 +1629,7 @@ mod runtime {
             if domain.is_empty() { return Err(Error::InvalidDomain(domain)); }
             let cur_key = resolve_cur_key(&arc0, locale)?.into_owned();
             for k in &order {
-                let vars = BorrowedVars::Batch { global, per_key, cur: k.as_str() };
+                let vars = BorrowedVars::Batch { global: global_vars, per_key, cur: k.as_str() };
                 match retry_lookup(arc0.clone(), &cur_key, &domain, k, vars, |loc, dom| {
                     TLS.with(|c| -> Result<Arc<Snapshot>> {
                         let mut b = c.borrow_mut();
@@ -1649,7 +1650,7 @@ mod runtime {
             if domain.is_empty() { return Err(Error::InvalidDomain(domain)); }
             let cur_key = resolve_cur_key(&arc, locale)?.into_owned();
             for k in &order {
-                let vars = BorrowedVars::Batch { global, per_key, cur: k.as_str() };
+                let vars = BorrowedVars::Batch { global: global_vars, per_key, cur: k.as_str() };
                 match retry_lookup(arc.clone(), &cur_key, &domain, k, vars, |loc, dom| {
                     global().update(|s| { let _ = snapshot::load_from_files(s, loc, dom); });
                     Ok(global().read())
@@ -1685,7 +1686,6 @@ mod runtime {
 // ===========================================================================
 
 pub mod batch {
-    use super::runtime;
     use super::{Error, Result};
     use std::collections::HashMap;
 
