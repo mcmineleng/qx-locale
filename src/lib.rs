@@ -11,8 +11,22 @@
 //! - locale 与文件名解耦：section 名才是真正的 locale。
 //! - `.locale` 不自述 locale/domain，由外部路径提供。
 //!
+//! ## 本次改造要点
+//! - 去 Unix 专有逻辑：默认查找目录按平台区分（Windows: AppData/ProgramData；
+//!   Unix: ~/.local/share 与 /usr/share）。
+//! - 新增 [`get_system_locale`]：屏蔽平台差异获取系统语言（原样返回，不做别名映射）。
+//! - locale 存取**保留编码后缀**（如 `zh_CN.UTF-8` 的 `.UTF-8`）；仅在做文件/表匹配时
+//!   才剥离 `.encoding` 并规范化。
+//! - 去掉“C 兜底翻译文件”支持：`[locale.C]` / `[locale.POSIX]` 不再产出 `.locale`，
+//!   而是作为**内置硬编码表**由编码期返回（build.rs 嵌入调用方）。且 C 与 POSIX 标签
+//!   二者至多出现一个。
+//! - `get_text(key, domain, "C")` 不再走翻译文件；C/POSIX 由调用方按内置表自行硬编码。
+//! - 新增**批量查询** `get_batch_text` / `thread_get_batch_text`（及 C FFI）：一次查多 key，
+//!   变量支持 `global` + 按 key 覆盖（key 级优先）。
+//! - 热路径性能优化：段展开改 `Cow<str>` + 纯字面量零拷贝快路径；`cur_key` 缓存进 Snapshot。
+//!
 //! 本文件为单主逻辑文件，按模块分区组织：
-//! `err` `normalize` `segment` `codec` `encode` `decode` `snapshot` `runtime` `ffi`。
+//! `err` `normalize` `system` `segment` `codec` `encode` `decode` `snapshot` `runtime` `batch` `ffi`。
 
 // 说明：各子模块各自 `use` 所需类型；crate 根不保留全局 `use`，避免 unused 警告。
 
@@ -113,17 +127,29 @@ pub mod normalize {
         has_alnum
     }
 
-    /// 去掉编码后缀：`.UTF8`、`.GBK` 等 `.xxx` 整体丢弃，只保留点号前的部分。
-    fn strip_encoding_suffix(tag: &str) -> &str {
+    /// 去掉编码后缀：`.UTF8`、`.GBK`、`.你妈` 等 `.xxx` 整体丢弃，只保留点号前的部分。
+    pub fn strip_encoding_suffix(tag: &str) -> &str {
         match tag.find('.') {
             Some(i) => &tag[..i],
             None => tag,
         }
     }
 
+    /// 按**第一个** `.` 分割出 (base, encoding后缀)。后缀保留原样（含大小写、任意字符）。
+    ///
+    /// 例：`zh_CN.UTF-8` -> (`zh_CN`, Some(`UTF-8`))；`zh_CN.你妈` -> (`zh_CN`, Some(`你妈`))；
+    /// `en` -> (`en`, None)。
+    pub fn split_suffix(tag: &str) -> (&str, Option<&str>) {
+        match tag.find('.') {
+            Some(i) => (&tag[..i], Some(&tag[i + 1..])),
+            None => (tag, None),
+        }
+    }
+
     /// 严格规范化（用于 TOML 内的标签 / 编码期）：
     /// - 只允许 `_`，不允许 `-`（见到 `-` 直接报错）。
     /// - 去编码后缀、转小写。
+    /// 返回**不含后缀**的匹配键。
     pub fn normalize_strict(tag: &str) -> Result<String> {
         let stripped = strip_encoding_suffix(tag.trim());
         if stripped.is_empty() {
@@ -138,10 +164,11 @@ pub mod normalize {
         Ok(stripped.to_lowercase())
     }
 
-    /// 宽松规范化（用于 `set_locale` 入参）：
+    /// 宽松规范化（用于 `set_locale` 入参、匹配键）：
     /// - `-` 与 `_` 等价（统一成 `_`）。
     /// - 大小写不敏感（转小写）。
     /// - 忽略编码后缀。
+    /// 返回**不含后缀**的匹配键。
     pub fn normalize_loose(tag: &str) -> Result<String> {
         let stripped = strip_encoding_suffix(tag.trim());
         if stripped.is_empty() {
@@ -153,6 +180,130 @@ pub mod normalize {
         }
         Ok(replaced.to_lowercase())
     }
+
+    /// 匹配键：去编码后缀 + 规范化（`-`→`_`，小写）。
+    /// 用于**文件名与内存表的查找**，保证 `zh-CN.UTF-8`、`zh_cn.gbk` 都命中 `zh_cn`。
+    pub fn match_key(tag: &str) -> Result<String> {
+        let (base, _) = split_suffix(tag.trim());
+        normalize_loose(base)
+    }
+
+    /// 规范 id：主体规范化（`-`→`_`，小写）但**保留编码后缀原样**。
+    /// 用于 `set_locale` / `get_locale` 的存取与显示，使 `get_locale()` 能原样带回 `.UTF-8`。
+    ///
+    /// 例：`zh-CN.UTF-8` -> `zh_cn.UTF-8`；`en` -> `en`；`C` -> `c`。
+    pub fn canonical(tag: &str) -> Result<String> {
+        let t = tag.trim();
+        if t.is_empty() {
+            return Err(Error::InvalidLocale(t.to_string()));
+        }
+        let (base, suffix) = split_suffix(t);
+        let base_n = normalize_loose(base)?;
+        Ok(match suffix {
+            Some(s) if !s.is_empty() => format!("{base_n}.{s}"),
+            _ => base_n,
+        })
+    }
+
+    /// 是否为 C / POSIX 伪 locale（匹配键口径）。此类 locale 不做翻译文件，走内置硬编码表。
+    pub fn is_builtin_key(match_key: &str) -> bool {
+        matches!(match_key, "c" | "posix")
+    }
+}
+
+// ===========================================================================
+// 系统 locale 探测（屏蔽平台差异）
+// ===========================================================================
+
+pub mod system {
+    /// 获取系统 locale 的**原始字符串**：不做任何别名映射、保留 `.encoding`、保留大小写。
+    ///
+    /// - Unix/Linux 优先级：`LANGUAGE`(取冒号首段) > `LC_ALL` > `LC_MESSAGES` > `LANG`。
+    /// - Windows：环境变量 `LANGUAGE`/`LC_ALL`/`LANG` 优先；否则调用 Win32
+    ///   `GetUserDefaultLocaleName`（如 `zh-CN`，转换为 `zh_CN`）。
+    ///
+    /// 变量不存在、为空或全为空白时视为“未设置”，继续向下查找；全部缺失返回 `None`。
+    /// 返回值可能为 `C` / `POSIX`（按系统原样），调用方据此自行硬编码。
+    pub fn get_system_locale() -> Option<String> {
+        raw_system_locale()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+    }
+
+    /// 系统提供的 fallback 顺序（用于自动填充 `fallback_order`）。
+    ///
+    /// 主要来自 `LANGUAGE` 的冒号分隔序列（如 `aa_AA:bb_BB` -> `[aa_aa, bb_bb]`）。
+    /// 若无法得到则为空。返回值已做匹配键规范化（小写、`_`，去后缀）。
+    pub fn system_fallback_order() -> Vec<String> {
+        let mut out = Vec::new();
+        if let Ok(v) = std::env::var("LANGUAGE") {
+            for seg in v.split(':') {
+                let s = seg.trim();
+                if s.is_empty() {
+                    continue;
+                }
+                if let Ok(m) = super::normalize::match_key(s) {
+                    if !out.contains(&m) {
+                        out.push(m);
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    #[cfg(unix)]
+    fn raw_system_locale() -> Option<String> {
+        // LANGUAGE 可能是 "aa_AA:bb_BB"，取第 1 段作为主 locale。
+        if let Ok(v) = std::env::var("LANGUAGE") {
+            if let Some(first) = v.split(':').map(|s| s.trim()).find(|s| !s.is_empty()) {
+                return Some(first.to_string());
+            }
+        }
+        for key in &["LC_ALL", "LC_MESSAGES", "LANG"] {
+            if let Ok(v) = std::env::var(key) {
+                if !v.trim().is_empty() {
+                    return Some(v);
+                }
+            }
+        }
+        None
+    }
+
+    #[cfg(windows)]
+    fn raw_system_locale() -> Option<String> {
+        // 环境变量优先（与 Unix 口径一致，便于交叉配置）。
+        if let Ok(v) = std::env::var("LANGUAGE") {
+            if let Some(first) = v.split(':').map(|s| s.trim()).find(|s| !s.is_empty()) {
+                return Some(first.to_string());
+            }
+        }
+        for key in &["LC_ALL", "LANG"] {
+            if let Ok(v) = std::env::var(key) {
+                if !v.trim().is_empty() {
+                    return Some(v);
+                }
+            }
+        }
+        // 回退到 Win32 API：GetUserDefaultLocaleName 形如 "zh-CN"。
+        unsafe {
+            let mut buf = [0u16; 85]; // LOCALE_NAME_MAX_LENGTH = 85
+            let len = GetUserDefaultLocaleName(buf.as_mut_ptr(), buf.len() as i32);
+            if len > 0 {
+                let s = String::from_utf16_lossy(&buf[..len as usize]);
+                let replaced = s.replace('-', "_");
+                if !replaced.trim().is_empty() {
+                    return Some(replaced);
+                }
+            }
+        }
+        None
+    }
+}
+
+#[cfg(windows)]
+unsafe extern "system" {
+    fn GetUserDefaultLocaleName(lpLocaleName: *mut u16, cchLocaleName: i32) -> i32;
 }
 
 // ===========================================================================
@@ -301,6 +452,12 @@ pub mod segment {
         }
         out
     }
+
+    /// 段列表是否全为字面量（无任何变量 / locale 引用）。
+    /// 热路径快判定：纯字面量条目可零拷贝返回，免去 clone 段树与字符串拼接。
+    pub fn is_all_literal(segs: &[Segment]) -> bool {
+        segs.iter().all(|s| matches!(s, Segment::Literal(_)))
+    }
 }
 
 // ===========================================================================
@@ -437,12 +594,28 @@ pub mod encode {
     use std::collections::{HashMap, HashSet};
     use std::path::Path;
 
-    /// 解析后的统一 AST：locale -> key -> 段列表。
+    /// 解析后的统一 AST：locale(匹配键) -> key -> 段列表。
     type Ast = HashMap<String, HashMap<String, Vec<segment::Segment>>>;
+
+    /// 编码结果：
+    /// - `written_files`：实际写出的 `.locale` 文件路径（不含 C/POSIX，它们不产文件）。
+    /// - `builtin`：C/POSIX 伪 locale 的“内置硬编码表”(key -> 已还原文本)，
+    ///   无论来源是 `[locale.C]` 还是 `[locale.POSIX]`，都并入同一张表（不区分）。
+    ///   build.rs 可经 [`render_builtin_rs`] 生成 Rust 源码嵌入调用方。
+    #[derive(Debug, Clone, Default, PartialEq, Eq)]
+    pub struct EncodeResult {
+        pub written_files: Vec<String>,
+        pub builtin: HashMap<String, String>,
+    }
 
     /// 编码多份 TOML 到 `<out_dir>/<locale>/<domain>.locale`。
     /// 一次调用只编码一个 domain。展开 [alias] 为实体文件。
-    pub fn encode_locale_file(toml_paths: &[&str], out_dir: &str, domain: &str) -> Result<Vec<String>> {
+    /// C/POSIX 伪 locale 不产文件，改以 [`EncodeResult::builtin`] 返回。
+    pub fn encode_locale_file(
+        toml_paths: &[&str],
+        out_dir: &str,
+        domain: &str,
+    ) -> Result<EncodeResult> {
         let domain = validate_domain(domain)?;
         let mut raw: Vec<(String, String)> = Vec::new(); // (origin, content)
         for p in toml_paths {
@@ -452,7 +625,7 @@ pub mod encode {
         encode_inner(raw, out_dir, &domain)
     }
 
-    pub fn encode_locale_bin(toml_bytes: &[u8], out_dir: &str, domain: &str) -> Result<Vec<String>> {
+    pub fn encode_locale_bin(toml_bytes: &[u8], out_dir: &str, domain: &str) -> Result<EncodeResult> {
         let domain = validate_domain(domain)?;
         let content = String::from_utf8(toml_bytes.to_vec()).map_err(|_| Error::Parse("toml not utf-8".into()))?;
         encode_inner(vec![("<mem>".into(), content)], out_dir, &domain)
@@ -465,11 +638,19 @@ pub mod encode {
         Ok(d.to_string())
     }
 
-    fn encode_inner(raw: Vec<(String, String)>, out_dir: &str, domain: &str) -> Result<Vec<String>> {
+    fn encode_inner(
+        raw: Vec<(String, String)>,
+        out_dir: &str,
+        domain: &str,
+    ) -> Result<EncodeResult> {
         let mut ast: Ast = HashMap::new();
         let mut aliases: Vec<(String, String)> = Vec::new();
         // key 出现来源追踪，用于同 key 冲突检测
         let mut key_origin: HashMap<(String, String), String> = HashMap::new();
+        // 内置 C/POSIX 硬编码表（不区分来源，同名合并）
+        let mut builtin: HashMap<String, String> = HashMap::new();
+        // 记录已见过的内置伪 locale 类型（"c" 或 "posix"），二者至多一个
+        let mut builtin_kind: Option<String> = None;
 
         for (origin, content) in raw {
             let table: toml::Table = toml::from_str(&content).map_err(|e| Error::Parse(format!("{origin}: {e}")))?;
@@ -478,8 +659,30 @@ pub mod encode {
                     "locale" => {
                         let loc_tbl = top_val.as_table().ok_or_else(|| Error::Parse(format!("{origin}: [locale] must be a table")))?;
                         for (loc_tag, loc_body) in loc_tbl {
-                            let loc = normalize::normalize_strict(loc_tag)?;
+                            let mkey = normalize::match_key(loc_tag)?;
                             let kv = loc_body.as_table().ok_or_else(|| Error::Parse(format!("{origin}: [locale.{loc_tag}] must be a table")))?;
+
+                            // C / POSIX：不产翻译文件，收集为内置硬编码表。
+                            if normalize::is_builtin_key(&mkey) {
+                                if let Some(prev) = builtin_kind.as_deref() {
+                                    if prev != mkey {
+                                        return Err(Error::Parse(format!(
+                                            "{origin}: [locale.C] and [locale.POSIX] are mutually exclusive; only one may be defined"
+                                        )));
+                                    }
+                                }
+                                builtin_kind = Some(mkey.clone());
+                                for (k, v) in kv {
+                                    let val = v.as_str().ok_or_else(|| Error::Parse(format!("{origin}: C/POSIX.{k} must be a string")))?;
+                                    let segs = segment::scan(val)?;
+                                    let text = segment::segments_to_text(&segs);
+                                    builtin.insert(k.clone(), text);
+                                }
+                                continue;
+                            }
+
+                            // 普通 locale：严格校验标签（配置期不允许 '-'）。
+                            let loc = normalize::normalize_strict(loc_tag)?;
                             let entry = ast.entry(loc.clone()).or_default();
                             for (k, v) in kv {
                                 let val = v.as_str().ok_or_else(|| Error::Parse(format!("{origin}: {loc}.{k} must be a string")))?;
@@ -505,7 +708,7 @@ pub mod encode {
             }
         }
 
-        // 静态检测 ${locale} 引用环（含自引用）
+        // 静态检测 ${locale:key} 引用环（含自引用）
         detect_ref_cycles(&ast)?;
 
         // 校验别名链无环
@@ -535,7 +738,56 @@ pub mod encode {
                 written.push(file.to_string_lossy().into_owned());
             }
         }
-        Ok(written)
+
+        Ok(EncodeResult {
+            written_files: written,
+            builtin,
+        })
+    }
+
+    /// 生成嵌入调用方的 Rust 源码：一个按 key 查内置（C/POSIX）字符串的函数。
+    ///
+    /// 生成形如：
+    /// ```text
+    /// pub fn qx_builtin(key: &str) -> Option<&'static str> { match key { ... => Some(...), _ => None } }
+    /// ```
+    /// build.rs 可把返回值写入 `$OUT_DIR/builtin.rs`，调用方 `include!` 进来；
+    /// 当运行期 locale 为 C/POSIX 时，直接用该表硬编码取值，而不查翻译文件。
+    pub fn render_builtin_rs(builtin: &HashMap<String, String>, fn_name: &str) -> String {
+        let mut s = String::new();
+        s.push_str("// @generated by qx-locale build script. DO NOT EDIT.\n");
+        s.push_str("#![allow(clippy::all)]\n");
+        s.push_str(&format!(
+            "pub fn {}(key: &str) -> Option<&'static str> {{\n",
+            fn_name
+        ));
+        s.push_str("    match key {\n");
+        let mut keys: Vec<_> = builtin.keys().cloned().collect();
+        keys.sort();
+        for k in &keys {
+            let v = &builtin[k];
+            s.push_str(&format!("        {} => Some({}),\n", rust_str_lit(k), rust_str_lit(v)));
+        }
+        s.push_str("        _ => None,\n    }\n}\n");
+        s
+    }
+
+    /// 生成 Rust 字符串字面量（含转义）。
+    fn rust_str_lit(s: &str) -> String {
+        let mut o = String::with_capacity(s.len() + 2);
+        o.push('"');
+        for ch in s.chars() {
+            match ch {
+                '"' => o.push_str("\\\""),
+                '\\' => o.push_str("\\\\"),
+                '\n' => o.push_str("\\n"),
+                '\r' => o.push_str("\\r"),
+                '\t' => o.push_str("\\t"),
+                c => o.push(c),
+            }
+        }
+        o.push('"');
+        o
     }
 
     /// 解析别名链，返回 (别名规范化名 -> 目标真实locale规范化名)。检测环。
@@ -627,7 +879,7 @@ pub mod decode {
     use std::path::Path;
 
     /// 从 .locale 路径推断 (locale, domain)。
-    /// 路径形如 `.../<locale>/<domain>.locale`。
+    /// 路径形如 `.../<locale>/<domain>.locale`。locale 取目录名并做严格规范化。
     pub fn infer_locale_domain(path: &str) -> Result<(String, String)> {
         let p = Path::new(path);
         let file = p.file_name().and_then(|s| s.to_str()).ok_or_else(|| Error::Other(format!("bad path {path}")))?;
@@ -746,34 +998,50 @@ pub mod decode {
 mod snapshot {
     use super::normalize;
     use super::segment::Segment;
+    use super::system;
     use super::{codec, Error, Result};
     use std::collections::{HashMap, HashSet};
     use std::path::PathBuf;
     use std::sync::{Arc, RwLock};
 
     /// 一份不可变配置+数据快照。Arc 共享，写时复制。
+    ///
+    /// `locale` 字段存**保留编码后缀**的规范 id（如 `zh_cn.UTF-8`），供 `get_locale`
+    /// 原样带回；一切文件/表查找都经 [`normalize::match_key`] 剥离后缀后再比对。
+    ///
+    /// `cur_key` 是 `locale` 对应的匹配键缓存：使 `get_text(None)` 热路径免去每次
+    /// `canonical`+`match_key` 的重复扫描与小写分配。所有会改 `locale` 的写入点
+    /// 必须同步刷新 `cur_key`。
     #[derive(Clone, Debug)]
     pub struct Snapshot {
         pub locale: String,
+        /// `locale` 的匹配键缓存（去后缀、小写）。与 `locale` 保持一致。
+        pub cur_key: String,
         pub domain: String,
         pub locale_dirs: Vec<String>,
         pub fallback_order: Option<Vec<String>>,
-        /// locale -> (key -> segs)。内存已加载数据（手动注入 + 按需缓存）。
+        /// locale(匹配键) -> (key -> segs)。内存已加载数据（手动注入 + 按需缓存）。
         pub tables: HashMap<String, HashMap<String, Vec<Segment>>>,
-        /// 已尝试从文件加载过的 (locale, domain)，避免重复 IO。
+        /// 已尝试从文件加载过的 (匹配键locale, domain)，避免重复 IO。
         pub loaded_files: HashSet<(String, String)>,
     }
 
     impl Snapshot {
         pub fn initial() -> Self {
             let dirs = default_locale_dirs();
-            let locale = std::env::var("LANG")
-                .ok()
-                .and_then(|v| normalize::normalize_loose(&v).ok())
+            // 首次即尝试系统 locale（保留后缀）；取不到则退化为 "c"（C/POSIX 由调用方硬编码）。
+            let locale = system::get_system_locale()
+                .and_then(|s| normalize::canonical(&s).ok())
                 .unwrap_or_else(|| "c".into());
-            let fallback_order = env_fallback_order();
+            // 预计算匹配键缓存（locale 此时已是规范 id，match_key 不会失败）。
+            let cur_key = normalize::match_key(&locale).unwrap_or_else(|_| "c".into());
+            let fallback_order = env_fallback_order().or_else(|| {
+                let sys = system::system_fallback_order();
+                if sys.is_empty() { None } else { Some(sys) }
+            });
             Snapshot {
                 locale,
+                cur_key,
                 domain: "messages".into(),
                 locale_dirs: dirs,
                 fallback_order,
@@ -783,12 +1051,23 @@ mod snapshot {
         }
     }
 
-    /// 默认查找目录：用户级优先，系统级次之。可被 QX_LOCALE_DIR 覆盖。
+    /// 默认查找目录：用户级优先，系统级次之。可被 QX_LOCALE_DIR 覆盖（`:`或`;`分隔）。
     pub fn default_locale_dirs() -> Vec<String> {
         if let Ok(v) = std::env::var("QX_LOCALE_DIR") {
-            let d: Vec<String> = v.split(':').filter(|s| !s.is_empty()).map(|s| s.to_string()).collect();
-            if !d.is_empty() { return d; }
+            let d: Vec<String> = v
+                .split(|c| c == ':' || c == ';')
+                .filter(|s| !s.is_empty())
+                .map(|s| s.to_string())
+                .collect();
+            if !d.is_empty() {
+                return d;
+            }
         }
+        platform_default_dirs()
+    }
+
+    #[cfg(unix)]
+    fn platform_default_dirs() -> Vec<String> {
         let mut dirs = Vec::new();
         if let Ok(home) = std::env::var("HOME") {
             dirs.push(format!("{home}/.local/share/qx-locale"));
@@ -797,11 +1076,27 @@ mod snapshot {
         dirs
     }
 
+    #[cfg(windows)]
+    fn platform_default_dirs() -> Vec<String> {
+        // 用户级 AppData 优先，系统级 ProgramData 次之。
+        let mut dirs = Vec::new();
+        if let Ok(local) = std::env::var("LOCALAPPDATA") {
+            dirs.push(format!("{local}\\qx-locale"));
+        }
+        if let Ok(appdata) = std::env::var("APPDATA") {
+            dirs.push(format!("{appdata}\\qx-locale"));
+        }
+        if let Ok(pd) = std::env::var("ProgramData") {
+            dirs.push(format!("{pd}\\qx-locale"));
+        }
+        dirs
+    }
+
     pub fn env_fallback_order() -> Option<Vec<String>> {
         std::env::var("QX_LOCALE_FALLBACK").ok().map(|v| {
-            v.split(':')
+            v.split(|c| c == ':' || c == ';')
                 .filter(|s| !s.is_empty())
-                .filter_map(|s| normalize::normalize_loose(s).ok())
+                .filter_map(|s| normalize::match_key(s).ok())
                 .collect()
         })
     }
@@ -820,17 +1115,23 @@ mod snapshot {
         }
     }
 
-    /// 尝试从文件按需加载某 (locale, domain) 到快照表。返回是否新加载。
+    /// 尝试从文件按需加载某 (locale, domain) 到快照表。`locale` 为原始或匹配键皆可，
+    /// 内部统一经 match_key 规范化后定位目录与去重。返回是否新加载。
     pub fn load_from_files(snap: &mut Snapshot, locale: &str, domain: &str) -> Result<bool> {
-        let key = (locale.to_string(), domain.to_string());
+        let mkey = normalize::match_key(locale)?;
+        // C/POSIX 不做翻译文件，直接跳过。
+        if normalize::is_builtin_key(&mkey) {
+            snap.loaded_files.insert((mkey.clone(), domain.to_string()));
+            return Ok(false);
+        }
+        let key = (mkey.clone(), domain.to_string());
         if snap.loaded_files.contains(&key) {
             return Ok(false);
         }
-        // 已内存有表也算已就绪
         let mut loaded_any = false;
         let mut merged: HashMap<String, Vec<Segment>> = HashMap::new();
         for base in &snap.locale_dirs {
-            let file = PathBuf::from(base).join(locale).join(format!("{domain}.locale"));
+            let file = PathBuf::from(base).join(&mkey).join(format!("{domain}.locale"));
             if file.exists() {
                 let bytes = std::fs::read(&file).map_err(|e| Error::Io(format!("{}: {e}", file.display())))?;
                 let entries = codec::decode_entries(&bytes)?;
@@ -840,7 +1141,7 @@ mod snapshot {
         }
         snap.loaded_files.insert(key);
         if !merged.is_empty() {
-            snap.tables.entry(locale.to_string()).or_default().extend(merged);
+            snap.tables.entry(mkey).or_default().extend(merged);
         }
         Ok(loaded_any)
     }
@@ -852,9 +1153,11 @@ mod snapshot {
 
 mod runtime {
     use super::normalize;
-    use super::segment::Segment;
+    use super::segment::{self, Segment};
     use super::snapshot::{self, Snapshot};
+    use super::system;
     use super::{Error, Result, MAX_EXPAND_DEPTH};
+    use std::borrow::Cow;
     use std::collections::HashMap;
     use std::sync::{Arc, OnceLock};
 
@@ -870,12 +1173,18 @@ mod runtime {
 
     // ---------- 全局 API ----------
 
+    /// 设置当前 locale。入参保留编码后缀（`-`→`_`、小写规范化主体，`.xxx` 原样保留）。
     pub fn set_locale(tag: &str) -> Result<()> {
-        let n = normalize::normalize_loose(tag)?;
-        global().update(|s| { s.locale = n; });
+        let n = normalize::canonical(tag)?;
+        let ck = normalize::match_key(&n)?;
+        global().update(|s| { s.locale = n; s.cur_key = ck; });
         Ok(())
     }
+    /// 获取当前 locale（**保留编码后缀**，如 `zh_cn.UTF-8`）。
     pub fn get_locale() -> Result<String> { Ok(global().read().locale.clone()) }
+
+    /// 获取系统 locale（屏蔽平台差异，**原样返回，不做别名映射**，可能是 C/POSIX）。
+    pub fn get_system_locale() -> Option<String> { system::get_system_locale() }
 
     pub fn set_domain(d: &str) -> Result<()> {
         if d.is_empty() || d.contains('/') || d.contains('\\') {
@@ -897,7 +1206,7 @@ mod runtime {
         let mut bad = Vec::new();
         let mut ok = Vec::new();
         for o in order {
-            match normalize::normalize_loose(o) {
+            match normalize::match_key(o) {
                 Ok(n) => ok.push(n),
                 Err(_) => bad.push(o.clone()),
             }
@@ -909,21 +1218,21 @@ mod runtime {
     pub fn get_fallback_order() -> Result<Option<Vec<String>>> { Ok(global().read().fallback_order.clone()) }
 
     pub fn load_locale_file(path: &str, locale: &str, domain: &str) -> Result<()> {
-        let loc = normalize::normalize_loose(locale)?;
+        let mkey = normalize::match_key(locale)?;
         let bytes = std::fs::read(path).map_err(|e| Error::Io(format!("{path}: {e}")))?;
-        load_bytes_inner(&loc, domain, &bytes, true)
+        load_bytes_inner(&mkey, domain, &bytes, true)
     }
     pub fn load_locale_bin(bytes: &[u8], locale: &str, domain: &str) -> Result<()> {
-        let loc = normalize::normalize_loose(locale)?;
-        load_bytes_inner(&loc, domain, bytes, true)
+        let mkey = normalize::match_key(locale)?;
+        load_bytes_inner(&mkey, domain, bytes, true)
     }
 
-    fn load_bytes_inner(loc: &str, domain: &str, bytes: &[u8], to_global: bool) -> Result<()> {
+    fn load_bytes_inner(mkey: &str, domain: &str, bytes: &[u8], to_global: bool) -> Result<()> {
         let entries = super::codec::decode_entries(bytes)?;
         let apply = |s: &mut Snapshot| {
-            let t = s.tables.entry(loc.to_string()).or_default();
+            let t = s.tables.entry(mkey.to_string()).or_default();
             for (k, v) in entries { t.insert(k, v); }
-            s.loaded_files.insert((loc.to_string(), domain.to_string()));
+            s.loaded_files.insert((mkey.to_string(), domain.to_string()));
         };
         if to_global { global().update(apply); }
         else {
@@ -938,29 +1247,39 @@ mod runtime {
         Ok(())
     }
 
-    // ---------- 查找上下文：避免每次 get_text 都克隆整个 Snapshot ----------
+    // ---------- 变量视图：单条 & 批量共用展开核心，零额外分配 ----------
 
-    /// 只在只读快照上执行的查找/展开核心。
-    /// 若中途需要按需加载文件，则先返回一个 `NeedLoad(locale, domain)` 标记，
-    /// 由外层加载后重试，从而避免在只读借用上做可变操作。
-    fn try_lookup_readonly(
-        snap: &Snapshot,
-        cur: &str,
-        domain: &str,
-        key: &str,
-        vars: &HashMap<String, String>,
-    ) -> std::result::Result<String, LookupOutcome> {
-        match resolve_segments_readonly(snap, cur, domain, key, &mut Vec::new()) {
-            Ok(Some(segs)) => {
-                match expand_segments_readonly(snap, domain, cur, &segs, vars, &mut Vec::new(), &mut 0) {
-                    Ok(s) => std::result::Result::Ok(s),
-                    Err(o) => std::result::Result::Err(o),
+    /// 变量查找视图。单条查询传 `Single(map)`；批量查询传 `Batch`。
+    /// 这样展开核心只写一份，且批量路径无需为每条 key 合并出新的 HashMap。
+    #[derive(Clone, Copy)]
+    enum BorrowedVars<'a> {
+        Single(&'a HashMap<String, String>),
+        Batch {
+            global: &'a HashMap<String, String>,
+            per_key: &'a HashMap<String, HashMap<String, String>>,
+            cur: &'a str,
+        },
+    }
+
+    impl<'a> BorrowedVars<'a> {
+        #[inline]
+        fn lookup(&self, name: &str) -> Option<&'a str> {
+            match self {
+                BorrowedVars::Single(m) => m.get(name).map(|s| s.as_str()),
+                BorrowedVars::Batch { global, per_key, cur } => {
+                    // key 级优先，其次 global
+                    if let Some(pk) = per_key.get(*cur) {
+                        if let Some(v) = pk.get(name) {
+                            return Some(v.as_str());
+                        }
+                    }
+                    global.get(name).map(|s| s.as_str())
                 }
             }
-            Ok(None) => std::result::Result::Err(LookupOutcome::NotFound(format!("{domain}:{key} (locale={cur})"))),
-            Err(o) => std::result::Result::Err(o),
         }
     }
+
+    // ---------- 查找上下文：避免每次 get_text 都克隆整个 Snapshot ----------
 
     /// 只读查找的中间结果：要么命中、要么需要触发一次按需加载、要么确定缺失/出错。
     enum LookupOutcome {
@@ -986,13 +1305,19 @@ mod runtime {
         }
     }
 
+    enum Lookup {
+        Hit(Vec<Segment>),
+        NeedLoad(String),
+        Miss,
+    }
+
     /// 只读查找：返回 Ok(Some(segs)) 命中，Ok(None) 未命中，Err(NeedLoad) 需要加载。
+    /// `cur` 为**匹配键**（已去后缀、小写）。不再做 C 兜底文件加载（C/POSIX 由调用方硬编码）。
     fn resolve_segments_readonly(
         snap: &Snapshot,
         cur: &str,
         domain: &str,
         key: &str,
-        _stack: &mut Vec<String>,
     ) -> std::result::Result<Option<Vec<Segment>>, LookupOutcome> {
         // 1) 当前 locale
         match lookup_locale_readonly(snap, cur, domain, key)? {
@@ -1000,7 +1325,7 @@ mod runtime {
             Lookup::NeedLoad(loc) => return Err(LookupOutcome::NeedLoad(loc, domain.to_string())),
             Lookup::Miss => {}
         }
-        // 2) fallback 链
+        // 2) fallback 链（自定义顺序或默认层级回退）
         let chain = build_fallback_chain(cur, &snap.fallback_order);
         for loc in chain {
             match lookup_locale_readonly(snap, &loc, domain, key)? {
@@ -1009,30 +1334,21 @@ mod runtime {
                 Lookup::Miss => {}
             }
         }
-        // 3) C 兜底
-        if cur != "c" {
-            match lookup_locale_readonly(snap, "c", domain, key)? {
-                Lookup::Hit(s) => return Ok(Some(s)),
-                Lookup::NeedLoad(l) => return Err(LookupOutcome::NeedLoad(l, domain.to_string())),
-                Lookup::Miss => {}
-            }
-        }
+        // 3) 不再回退到 C 翻译文件（C/POSIX 由调用方按内置表自行硬编码）。
         Ok(None)
     }
 
-    enum Lookup {
-        Hit(Vec<Segment>),
-        NeedLoad(String),
-        Miss,
-    }
-
-    /// 在只读快照上查单个 locale：内存命中、内存无但未尝试过文件则请求加载、否则未命中。
+    /// 在只读快照上查单个 locale：`locale` 为匹配键。内存命中 / 未加载过文件则请求加载 / 否则未命中。
     fn lookup_locale_readonly(
         snap: &Snapshot,
         locale: &str,
         domain: &str,
         key: &str,
     ) -> std::result::Result<Lookup, LookupOutcome> {
+        // C/POSIX 不做翻译文件：直接未命中（交调用方硬编码）。
+        if normalize::is_builtin_key(locale) {
+            return Ok(Lookup::Miss);
+        }
         if let Some(t) = snap.tables.get(locale) {
             if let Some(segs) = t.get(key) {
                 return Ok(Lookup::Hit(segs.clone()));
@@ -1044,23 +1360,45 @@ mod runtime {
         Ok(Lookup::Miss)
     }
 
-    /// 只读展开段列表。若遇到需要按需加载的 locale 引用，则冒泡 NeedLoad。
+    /// 段列表是否可在给定变量表下零拷贝返回（全字面量 => 无变量/locale引用需展开）。
+    /// 与变量表无关，纯结构判定。
+    fn is_static_literal(segs: &[Segment]) -> bool {
+        segment::is_all_literal(segs)
+    }
+
+    /// 把纯字面量段拼成单个 &str 的快路径：仅当**恰好一段** Literal 时可零拷贝借用。
+    /// 多段字面量仍需拼接（返回 None 交给通用展开）。
+    fn single_literal_text(segs: &[Segment]) -> Option<&str> {
+        match segs {
+            [Segment::Literal(t)] => Some(t.as_str()),
+            _ => None,
+        }
+    }
+
+    /// 只读展开段列表。纯字面量命中零拷贝（返回 Cow::Borrowed）；含变量/引用才拼接。
     fn expand_segments_readonly(
         snap: &Snapshot,
         domain: &str,
         cur_locale: &str,
         segs: &[Segment],
-        vars: &HashMap<String, String>,
+        vars: BorrowedVars<'_>,
         stack: &mut Vec<String>,
         depth: &mut usize,
-    ) -> std::result::Result<String, LookupOutcome> {
+    ) -> std::result::Result<Cow<'_, str>, LookupOutcome> {
+        // 快路径：绝大多数条目是纯字面量，且常为单段 => 零拷贝直接借用。
+        if is_static_literal(segs) {
+            if let Some(t) = single_literal_text(segs) {
+                return Ok(Cow::Borrowed(t));
+            }
+            // 多段字面量：仍需拼接，但不能借用（无单一 &str），走下方通用拼接。
+        }
         let mut out = String::new();
         for s in segs {
             match s {
                 Segment::Literal(t) => out.push_str(t),
                 Segment::Var(name) => {
-                    let val = vars.get(name).ok_or_else(|| LookupOutcome::Err(Error::Other(format!("undefined var: {name}"))))?;
-                    let sub_segs = super::segment::scan(val).map_err(LookupOutcome::Err)?;
+                    let val = vars.lookup(name).ok_or_else(|| LookupOutcome::Err(Error::Other(format!("undefined var: {name}"))))?;
+                    let sub_segs = segment::scan(val).map_err(LookupOutcome::Err)?;
                     *depth += 1;
                     if *depth > MAX_EXPAND_DEPTH {
                         return Err(LookupOutcome::Err(Error::ExpandCycle(format!("max expand depth exceeded at var {name}"))));
@@ -1074,7 +1412,7 @@ mod runtime {
                         let mut c = stack.clone(); c.push(ref_key.clone());
                         return Err(LookupOutcome::Err(Error::ExpandCycle(c.join(" -> "))));
                     }
-                    let resolved = match resolve_segments_readonly(snap, cur_locale, domain, ref_key, &mut Vec::new())? {
+                    let resolved = match resolve_segments_readonly(snap, cur_locale, domain, ref_key)? {
                         Some(s) => s,
                         None => return Err(LookupOutcome::NotFound(format!("{domain}:{ref_key} (locale={cur_locale})"))),
                     };
@@ -1090,7 +1428,55 @@ mod runtime {
                 }
             }
         }
-        Ok(out)
+        Ok(Cow::Owned(out))
+    }
+
+    /// 单次只读查找+展开（供 get_text 用）。返回 owned String。
+    fn try_lookup_readonly(
+        snap: &Snapshot,
+        cur: &str,
+        domain: &str,
+        key: &str,
+        vars: BorrowedVars<'_>,
+    ) -> std::result::Result<String, LookupOutcome> {
+        match resolve_segments_readonly(snap, cur, domain, key) {
+            Ok(Some(segs)) => {
+                let cow = expand_segments_readonly(snap, domain, cur, &segs, vars, &mut Vec::new(), &mut 0)?;
+                Ok(cow.into_owned())
+            }
+            Ok(None) => Err(LookupOutcome::NotFound(format!("{domain}:{key} (locale={cur})"))),
+            Err(o) => Err(o),
+        }
+    }
+
+    /// 带“按需加载重试”的查找执行器：全局版与线程版共用，仅加载闭包不同。
+    fn retry_lookup(
+        mut arc: Arc<Snapshot>,
+        cur_key: &str,
+        domain: &str,
+        key: &str,
+        vars: BorrowedVars<'_>,
+        mut on_load: impl FnMut(&str, &str) -> std::result::Result<Arc<Snapshot>, Error>,
+    ) -> Result<String> {
+        for _ in 0..64 {
+            match try_lookup_readonly(&arc, cur_key, domain, key, vars) {
+                Ok(s) => return Ok(s),
+                Err(LookupOutcome::NeedLoad(loc, dom)) => {
+                    arc = on_load(&loc, &dom)?;
+                }
+                Err(LookupOutcome::NotFound(s)) => return Err(Error::KeyNotFound(s)),
+                Err(LookupOutcome::Err(e)) => return Err(e),
+            }
+        }
+        Err(Error::Other("too many on-demand loads".into()))
+    }
+
+    /// 解析当前 locale 的匹配键：显式 locale 走 canonical+match_key；缺省用快照缓存的 cur_key（零分配）。
+    fn resolve_cur_key<'a>(arc: &'a Snapshot, locale: Option<&str>) -> Result<Cow<'a, str>> {
+        Ok(match locale {
+            Some(l) => Cow::Owned(normalize::match_key(&normalize::canonical(l)?)?),
+            None => Cow::Borrowed(arc.cur_key.as_str()),
+        })
     }
 
     /// 全局 get_text：基于 Arc 只读查找；只在需要按需加载时才获取写锁。
@@ -1099,49 +1485,12 @@ mod runtime {
         let arc = global().read();
         let domain = domain.unwrap_or(&arc.domain).to_string();
         if domain.is_empty() { return Err(Error::InvalidDomain(domain)); }
-        let cur = match locale {
-            Some(l) => normalize::normalize_loose(l)?,
-            None => arc.locale.clone(),
-        };
+        let cur_key = resolve_cur_key(&arc, locale)?.into_owned();
 
-        // 最多重试若干轮：每轮要么命中，要么加载一个 (locale, domain) 后重试。
-        for _ in 0..64 {
-            match try_lookup_readonly(&arc, &cur, &domain, key, vars) {
-                Ok(s) => return Ok(s),
-                Err(LookupOutcome::NeedLoad(loc, dom)) => {
-                    global().update(|s| { let _ = snapshot::load_from_files(s, &loc, &dom); });
-                    // 重新取最新快照（Arc 廉价），继续循环
-                    let new_arc = global().read();
-                    return finish_with_arc(new_arc, &cur, &domain, key, vars);
-                }
-                Err(LookupOutcome::NotFound(s)) => return Err(Error::KeyNotFound(s)),
-                Err(LookupOutcome::Err(e)) => return Err(e),
-            }
-        }
-        Err(Error::Other("too many on-demand loads".into()))
-    }
-
-    /// 加载后继续查找（仍可能需要再加载，故递归/迭代混合；这里复用同一循环语义）。
-    fn finish_with_arc(
-        arc: Arc<Snapshot>,
-        cur: &str,
-        domain: &str,
-        key: &str,
-        vars: &HashMap<String, String>,
-    ) -> Result<String> {
-        let mut arc = arc;
-        for _ in 0..64 {
-            match try_lookup_readonly(&arc, cur, domain, key, vars) {
-                Ok(s) => return Ok(s),
-                Err(LookupOutcome::NeedLoad(loc, dom)) => {
-                    global().update(|s| { let _ = snapshot::load_from_files(s, &loc, &dom); });
-                    arc = global().read();
-                }
-                Err(LookupOutcome::NotFound(s)) => return Err(Error::KeyNotFound(s)),
-                Err(LookupOutcome::Err(e)) => return Err(e),
-            }
-        }
-        Err(Error::Other("too many on-demand loads".into()))
+        retry_lookup(arc, &cur_key, &domain, key, BorrowedVars::Single(vars), |loc, dom| {
+            global().update(|s| { let _ = snapshot::load_from_files(s, loc, dom); });
+            Ok(global().read())
+        })
     }
 
     // ---------- 线程局部 API ----------
@@ -1156,12 +1505,14 @@ mod runtime {
     }
 
     pub fn thread_set_locale(tag: &str) -> Result<()> {
-        let n = normalize::normalize_loose(tag)?;
-        tls_update(|s| { s.locale = n; })
+        let n = normalize::canonical(tag)?;
+        let ck = normalize::match_key(&n)?;
+        tls_update(|s| { s.locale = n; s.cur_key = ck; })
     }
     pub fn thread_get_locale() -> Result<String> {
         tls_read(|s| s.locale.clone())
     }
+    pub fn thread_get_system_locale() -> Option<String> { system::get_system_locale() }
     pub fn thread_set_domain(d: &str) -> Result<()> {
         if d.is_empty() || d.contains('/') || d.contains('\\') { return Err(Error::InvalidDomain(d.to_string())); }
         tls_update(|s| { s.domain = d.to_string(); })
@@ -1174,26 +1525,25 @@ mod runtime {
     pub fn thread_get_locale_dir() -> Result<Vec<String>> { tls_read(|s| s.locale_dirs.clone()) }
     pub fn thread_set_fallback_order(order: &[String]) -> Result<Vec<String>> {
         let mut bad = Vec::new(); let mut ok = Vec::new();
-        for o in order { match normalize::normalize_loose(o) { Ok(n) => ok.push(n), Err(_) => bad.push(o.clone()) } }
+        for o in order { match normalize::match_key(o) { Ok(n) => ok.push(n), Err(_) => bad.push(o.clone()) } }
         tls_update(|s| { s.fallback_order = Some(ok.clone()); })?;
         if bad.is_empty() { Ok(ok) } else { Err(Error::Other(format!("ignored invalid fallback entries: {}", bad.join(", ")))) }
     }
     pub fn thread_get_fallback_order() -> Result<Option<Vec<String>>> { tls_read(|s| s.fallback_order.clone()) }
     pub fn thread_load_locale_file(path: &str, locale: &str, domain: &str) -> Result<()> {
-        let loc = normalize::normalize_loose(locale)?;
+        let mkey = normalize::match_key(locale)?;
         let bytes = std::fs::read(path).map_err(|e| Error::Io(format!("{path}: {e}")))?;
-        load_bytes_inner(&loc, domain, &bytes, false)
+        load_bytes_inner(&mkey, domain, &bytes, false)
     }
     pub fn thread_load_locale_bin(bytes: &[u8], locale: &str, domain: &str) -> Result<()> {
-        let loc = normalize::normalize_loose(locale)?;
-        load_bytes_inner(&loc, domain, bytes, false)
+        let mkey = normalize::match_key(locale)?;
+        load_bytes_inner(&mkey, domain, bytes, false)
     }
 
-    /// 线程局部 get_text：不再整体克隆 Snapshot；只读查找，按需加载时在 TLS 内 make_mut。
+    /// 线程局部 get_text。
     pub fn thread_get_text(key: &str, domain: Option<&str>, locale: Option<&str>, vars: &HashMap<String, String>) -> Result<String> {
         if key.is_empty() { return Err(Error::InvalidKey(key.to_string())); }
 
-        // 先取只读 Arc 克隆（廉价，仅引用计数+1），释放 TLS 借用后再做可能的重活。
         let arc0: Arc<Snapshot> = TLS.with(|c| {
             let b = c.borrow();
             b.as_ref().cloned().ok_or(Error::ThreadNotEnabled)
@@ -1201,31 +1551,17 @@ mod runtime {
 
         let domain = domain.unwrap_or(&arc0.domain).to_string();
         if domain.is_empty() { return Err(Error::InvalidDomain(domain)); }
-        let cur = match locale {
-            Some(l) => normalize::normalize_loose(l)?,
-            None => arc0.locale.clone(),
-        };
+        let cur_key = resolve_cur_key(&arc0, locale)?.into_owned();
 
-        let mut arc = arc0;
-        for _ in 0..64 {
-            match try_lookup_readonly(&arc, &cur, &domain, key, vars) {
-                Ok(s) => return Ok(s),
-                Err(LookupOutcome::NeedLoad(loc, dom)) => {
-                    // 在 TLS 内原地 make_mut 加载（避免克隆整个表）
-                    TLS.with(|c| -> Result<()> {
-                        let mut b = c.borrow_mut();
-                        let snap = b.as_mut().ok_or(Error::ThreadNotEnabled)?;
-                        let m = Arc::make_mut(snap);
-                        let _ = snapshot::load_from_files(m, &loc, &dom);
-                        arc = snap.clone();
-                        Ok(())
-                    })?;
-                }
-                Err(LookupOutcome::NotFound(s)) => return Err(Error::KeyNotFound(s)),
-                Err(LookupOutcome::Err(e)) => return Err(e),
-            }
-        }
-        Err(Error::Other("too many on-demand loads".into()))
+        retry_lookup(arc0, &cur_key, &domain, key, BorrowedVars::Single(vars), |loc, dom| {
+            TLS.with(|c| -> Result<Arc<Snapshot>> {
+                let mut b = c.borrow_mut();
+                let snap = b.as_mut().ok_or(Error::ThreadNotEnabled)?;
+                let m = Arc::make_mut(snap);
+                let _ = snapshot::load_from_files(m, loc, dom);
+                Ok(snap.clone())
+            })
+        })
     }
 
     fn tls_read<R>(f: impl FnOnce(&Snapshot) -> R) -> Result<R> {
@@ -1245,7 +1581,89 @@ mod runtime {
         })
     }
 
-    /// 构造 fallback 链（不含 C 兜底，C 在调用处单独处理）。
+    // ---------- 批量查询核心 ----------
+
+    /// 判断某 key 的查找错误是否属于“局部错误”（仅该 key 失败，其余照常返回）。
+    /// 局部错误：key 缺失、展开环、未定义变量等与单个 key 内容相关的失败。
+    /// 非局部（全局性）错误：domain/locale 非法、线程视图未启用、IO/格式损坏等，
+    /// 这些会影响整批，应让整批返回 Err。
+    fn is_per_key_error(e: &Error) -> bool {
+        matches!(e,
+            Error::KeyNotFound(_)
+            | Error::ExpandCycle(_)
+            | Error::RefCycle(_)
+            | Error::Other(_)  // 如 "undefined var: ..."
+        )
+    }
+
+    /// 批量执行：对 order 中每个 key 复用单条查找核心（含按需加载重试）。
+    /// `thread_local=true` 走线程局部视图（需已 enable）。
+    ///
+    /// **部分成功语义**：单个 key 查找失败（NotFound / 展开环 / 未定义变量等局部错误）
+    /// 不中断整批——成功的进 `map`，失败的进 `errors`（key -> 错误描述），
+    /// `order` 始终保留全部 key。仅当遇到全局性错误（domain/locale 非法、
+    /// 线程视图未启用等）时整批返回 Err。
+    pub(crate) fn batch_exec_inner(
+        order: Vec<String>,
+        domain: Option<&str>,
+        locale: Option<&str>,
+        global: &HashMap<String, String>,
+        per_key: &HashMap<String, HashMap<String, String>>,
+        thread_local_mode: bool,
+    ) -> Result<crate::batch::BatchResult> {
+        if order.is_empty() {
+            return Err(Error::InvalidKey("batch keys empty".into()));
+        }
+        let mut out_map = HashMap::with_capacity(order.len());
+        let mut errors: HashMap<String, String> = HashMap::new();
+
+        // 取快照 + domain/cur_key（全局性错误在此处直接 ? 返回 Err）。
+        // 用一个闭包封装“单 key 查找”，两处模式（全局/线程局部）仅加载回调不同。
+        if thread_local_mode {
+            let arc0: Arc<Snapshot> = TLS.with(|c| {
+                let b = c.borrow();
+                b.as_ref().cloned().ok_or(Error::ThreadNotEnabled)
+            })?;
+            let domain = domain.unwrap_or(&arc0.domain).to_string();
+            if domain.is_empty() { return Err(Error::InvalidDomain(domain)); }
+            let cur_key = resolve_cur_key(&arc0, locale)?.into_owned();
+            for k in &order {
+                let vars = BorrowedVars::Batch { global, per_key, cur: k.as_str() };
+                match retry_lookup(arc0.clone(), &cur_key, &domain, k, vars, |loc, dom| {
+                    TLS.with(|c| -> Result<Arc<Snapshot>> {
+                        let mut b = c.borrow_mut();
+                        let snap = b.as_mut().ok_or(Error::ThreadNotEnabled)?;
+                        let m = Arc::make_mut(snap);
+                        let _ = snapshot::load_from_files(m, loc, dom);
+                        Ok(snap.clone())
+                    })
+                }) {
+                    Ok(s) => { out_map.insert(k.clone(), s); }
+                    Err(e) if is_per_key_error(&e) => { errors.insert(k.clone(), e.to_string()); }
+                    Err(e) => return Err(e),
+                }
+            }
+        } else {
+            let arc = global().read();
+            let domain = domain.unwrap_or(&arc.domain).to_string();
+            if domain.is_empty() { return Err(Error::InvalidDomain(domain)); }
+            let cur_key = resolve_cur_key(&arc, locale)?.into_owned();
+            for k in &order {
+                let vars = BorrowedVars::Batch { global, per_key, cur: k.as_str() };
+                match retry_lookup(arc.clone(), &cur_key, &domain, k, vars, |loc, dom| {
+                    global().update(|s| { let _ = snapshot::load_from_files(s, loc, dom); });
+                    Ok(global().read())
+                }) {
+                    Ok(s) => { out_map.insert(k.clone(), s); }
+                    Err(e) if is_per_key_error(&e) => { errors.insert(k.clone(), e.to_string()); }
+                    Err(e) => return Err(e),
+                }
+            }
+        }
+        Ok(crate::batch::BatchResult { map: out_map, order, errors })
+    }
+
+    /// 构造 fallback 链（不含 C 兜底，C/POSIX 交调用方硬编码）。
     fn build_fallback_chain(cur: &str, order: &Option<Vec<String>>) -> Vec<String> {
         if let Some(o) = order {
             // 自定义顺序：纯按数组，不叠加层级回退
@@ -1263,21 +1681,141 @@ mod runtime {
 }
 
 // ===========================================================================
+// 批量查询：get_batch_text / thread_get_batch_text
+// ===========================================================================
+
+pub mod batch {
+    use super::runtime;
+    use super::{Error, Result};
+    use std::collections::HashMap;
+
+    /// 批量查询变量表。
+    /// - `global`：本批所有 key 通用的变量。
+    /// - `per_key`：按 key 覆盖；某 key 与 global 同名时，**key 级优先**。
+    #[derive(Debug, Clone, Default, PartialEq, Eq)]
+    pub struct BatchVars {
+        pub global: HashMap<String, String>,
+        pub per_key: HashMap<String, HashMap<String, String>>,
+    }
+
+    impl BatchVars {
+        pub fn new() -> Self { Self::default() }
+        /// 只给全局变量（最常见的“整批通用变量”场景）。
+        pub fn with_global(global: HashMap<String, String>) -> Self {
+            Self { global, per_key: HashMap::new() }
+        }
+    }
+
+    /// 批量查询结果（**部分成功语义**）：
+    /// - `map`：查找**成功**的 key -> 文本（关联数组）。
+    /// - `order`：key 的查询顺序（与入参 `keys` 一致、去重后保留首次出现序），便于确定性遍历。
+    /// - `errors`：查找**失败**的 key -> 错误描述（局部错误，如 key 缺失 / 展开环 / 未定义变量）。
+    ///
+    /// 不变量：`map` 与 `errors` 的 key 互不相交；二者键之并 == `order` 的集合。
+    /// 即每个查询 key 要么在 `map`（成功）、要么在 `errors`（失败），不会遗漏。
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct BatchResult {
+        pub map: HashMap<String, String>,
+        pub order: Vec<String>,
+        pub errors: HashMap<String, String>,
+    }
+
+    impl BatchResult {
+        /// 按查询顺序返回**成功**的 (key, text) 序列。
+        pub fn iter_ordered(&self) -> impl Iterator<Item = (&str, &str)> {
+            self.order.iter().filter_map(|k| self.map.get(k).map(|v| (k.as_str(), v.as_str())))
+        }
+
+        /// 按查询顺序返回**失败**的 (key, error) 序列。
+        pub fn iter_errors_ordered(&self) -> impl Iterator<Item = (&str, &str)> {
+            self.order.iter().filter_map(|k| self.errors.get(k).map(|v| (k.as_str(), v.as_str())))
+        }
+
+        /// 是否全部成功（无失败 key）。
+        pub fn is_full_success(&self) -> bool { self.errors.is_empty() }
+
+        /// 是否全部失败（无成功 key）。
+        pub fn is_full_failure(&self) -> bool { self.map.is_empty() && !self.order.is_empty() }
+
+        /// 取某 key 的文本；若该 key 失败则返回 `Err(Error::KeyNotFound(msg))`。
+        pub fn get(&self, key: &str) -> Result<&str> {
+            if let Some(v) = self.map.get(key) { return Ok(v.as_str()); }
+            if let Some(e) = self.errors.get(key) {
+                return Err(Error::KeyNotFound(e.clone()));
+            }
+            Err(Error::KeyNotFound(format!("key not in batch result: {key}")))
+        }
+    }
+
+    /// 入参 key 去重（保留首次出现序），并对每个 key 做非空校验。
+    fn prepare_keys(keys: &[&str]) -> Result<Vec<String>> {
+        let mut order = Vec::with_capacity(keys.len());
+        let mut seen = std::collections::HashSet::new();
+        for k in keys {
+            if k.is_empty() { return Err(Error::InvalidKey((*k).to_string())); }
+            if seen.insert(k.to_string()) {
+                order.push(k.to_string());
+            }
+        }
+        Ok(order)
+    }
+
+    /// 全局批量查询。**部分成功语义**：单个 key 缺失/失败只记入 `BatchResult::errors`，
+    /// 其余 key 正常返回；仅全局性错误（domain 非法等）才返回 Err。
+    pub fn get_batch_text(
+        keys: &[&str],
+        domain: Option<&str>,
+        locale: Option<&str>,
+        vars: &BatchVars,
+    ) -> Result<BatchResult> {
+        let order = prepare_keys(keys)?;
+        super::__batch_exec(order, domain, locale, &vars.global, &vars.per_key, false)
+    }
+
+    /// 线程局部批量查询。需先 `thread_locale_enable()`。
+    pub fn thread_get_batch_text(
+        keys: &[&str],
+        domain: Option<&str>,
+        locale: Option<&str>,
+        vars: &BatchVars,
+    ) -> Result<BatchResult> {
+        let order = prepare_keys(keys)?;
+        super::__batch_exec(order, domain, locale, &vars.global, &vars.per_key, true)
+    }
+}
+
+/// 批量底层执行：复用 runtime 的查找核心。crate 根可见，供 batch 模块与 ffi 调用，
+/// 避免 batch <-> runtime 的可见性纠缠。
+#[doc(hidden)]
+pub fn __batch_exec(
+    order: Vec<String>,
+    domain: Option<&str>,
+    locale: Option<&str>,
+    global: &std::collections::HashMap<String, String>,
+    per_key: &std::collections::HashMap<String, std::collections::HashMap<String, String>>,
+    thread_local: bool,
+) -> Result<batch::BatchResult> {
+    runtime::batch_exec_inner(order, domain, locale, global, per_key, thread_local)
+}
+
+// ===========================================================================
 // 对外 Rust 原生 API（rlib 消费方直接用）
 // ===========================================================================
 
 pub use runtime::{
-    get_domain, get_fallback_order, get_locale, get_locale_dir, get_text,
+    get_domain, get_fallback_order, get_locale, get_locale_dir, get_system_locale, get_text,
     load_locale_bin, load_locale_file, set_domain, set_fallback_order, set_locale,
     set_locale_dir, thread_get_domain, thread_get_fallback_order, thread_get_locale,
-    thread_get_locale_dir, thread_get_text, thread_load_locale_bin,
+    thread_get_locale_dir, thread_get_system_locale, thread_get_text, thread_load_locale_bin,
     thread_load_locale_file, thread_locale_disable, thread_locale_enable,
     thread_set_domain, thread_set_fallback_order, thread_set_locale,
     thread_set_locale_dir,
 };
 
-pub use encode::{encode_locale_bin, encode_locale_file};
-pub use decode::{decode_locale_bin, decode_locale_file, Mode as DecodeMode, infer_locale_domain};
+pub use batch::{get_batch_text, thread_get_batch_text, BatchResult, BatchVars};
+pub use encode::{encode_locale_bin, encode_locale_file, render_builtin_rs, EncodeResult};
+pub use decode::{decode_locale_bin, decode_locale_file, infer_locale_domain, Mode as DecodeMode};
+pub use normalize::{canonical as canonical_locale, match_key as locale_match_key};
 
 // ===========================================================================
 // C FFI（cdylib 导出层）：extern "C" 薄壳，仅导出 qx_* 符号
@@ -1332,6 +1870,16 @@ pub mod ffi {
         match runtime::get_locale() {
             Ok(s) => unsafe { to_c(s) },
             Err(e) => { set_err(&e); std::ptr::null_mut() }
+        }
+    }
+
+    /// 获取系统 locale（原样返回，可能是 C/POSIX）。返回串须 qx_free_str 释放。
+    #[no_mangle]
+    pub extern "C" fn qx_get_system_locale() -> *mut c_char {
+        clear_err();
+        match runtime::get_system_locale() {
+            Some(s) => unsafe { to_c(s) },
+            None => std::ptr::null_mut(),
         }
     }
     #[no_mangle]
@@ -1440,17 +1988,7 @@ pub mod ffi {
             let k = unsafe { ptr_to_str(key) }?.to_string();
             let d = if domain.is_null() { None } else { Some(unsafe { ptr_to_str(domain) }?.to_string()) };
             let l = if locale.is_null() { None } else { Some(unsafe { ptr_to_str(locale) }?.to_string()) };
-            let mut vars = HashMap::new();
-            if !keys.is_null() && !values.is_null() {
-                for i in 0..len {
-                    let kp = unsafe { *keys.add(i) };
-                    let vp = unsafe { *values.add(i) };
-                    if kp.is_null() { continue; }
-                    let ks = unsafe { ptr_to_str(kp) }?.to_string();
-                    let vs = if vp.is_null() { String::new() } else { unsafe { ptr_to_str(vp) }?.to_string() };
-                    vars.insert(ks, vs);
-                }
-            }
+            let vars = collect_vars(keys, values, len)?;
             runtime::get_text(&k, d.as_deref(), l.as_deref(), &vars)
         };
         match run() { Ok(s) => unsafe { to_c(s) }, Err(e) => { set_err(&e); std::ptr::null_mut() } }
@@ -1493,6 +2031,15 @@ pub mod ffi {
     pub extern "C" fn qx_thread_locale_disable() { runtime::thread_locale_disable(); }
 
     #[no_mangle]
+    pub extern "C" fn qx_thread_get_system_locale() -> *mut c_char {
+        clear_err();
+        match runtime::thread_get_system_locale() {
+            Some(s) => unsafe { to_c(s) },
+            None => std::ptr::null_mut(),
+        }
+    }
+
+    #[no_mangle]
     pub extern "C" fn qx_thread_get_text(
         key: *const c_char, domain: *const c_char, locale: *const c_char,
         keys: *const *const c_char, values: *const *const c_char, len: usize,
@@ -1502,20 +2049,167 @@ pub mod ffi {
             let k = unsafe { ptr_to_str(key) }?.to_string();
             let d = if domain.is_null() { None } else { Some(unsafe { ptr_to_str(domain) }?.to_string()) };
             let l = if locale.is_null() { None } else { Some(unsafe { ptr_to_str(locale) }?.to_string()) };
-            let mut vars = HashMap::new();
-            if !keys.is_null() && !values.is_null() {
-                for i in 0..len {
-                    let kp = unsafe { *keys.add(i) };
-                    let vp = unsafe { *values.add(i) };
-                    if kp.is_null() { continue; }
-                    let ks = unsafe { ptr_to_str(kp) }?.to_string();
-                    let vs = if vp.is_null() { String::new() } else { unsafe { ptr_to_str(vp) }?.to_string() };
-                    vars.insert(ks, vs);
-                }
-            }
+            let vars = collect_vars(keys, values, len)?;
             runtime::thread_get_text(&k, d.as_deref(), l.as_deref(), &vars)
         };
         match run() { Ok(s) => unsafe { to_c(s) }, Err(e) => { set_err(&e); std::ptr::null_mut() } }
+    }
+
+    // ===================== 批量查询 FFI =====================
+
+    /// 单个 key 的变量段（C 侧扁平描述 per-key 覆盖）。
+    #[repr(C)]
+    pub struct QxKeyVars {
+        /// 目标 key（与 qx_get_batch_text 的 keys 中的某项精确匹配）。
+        pub key: *const c_char,
+        /// 该 key 的变量名数组（NULL 结尾）。
+        pub keys: *const *const c_char,
+        /// 该 key 的变量值数组（与 keys 平行，长度 count）。
+        pub values: *const *const c_char,
+        /// 长度。
+        pub count: usize,
+    }
+
+    /// 批量变量表（C 侧）。
+    #[repr(C)]
+    pub struct QxBatchVars {
+        /// 全局通用变量（本批所有 key 通用）。可为 NULL（无全局变量）。
+        pub global_keys: *const *const c_char,
+        pub global_values: *const *const c_char,
+        pub global_count: usize,
+        /// per-key 覆盖表。可为 NULL（无覆盖）。key 级同名优先于 global。
+        pub per_key: *const QxKeyVars,
+        pub per_key_count: usize,
+    }
+
+    /// 批量查询。
+    /// - keys：NULL 结尾的 key 数组（查询顺序即返回顺序）。
+    /// - 返回：与 keys **同序、同长**的结果串数组（NULL 结尾）。某槽位为 NULL 表示该 key
+    ///   缺失/无翻译（整批其它成功时）。整批失败返回 NULL（用 qx_last_error 取错）。
+    /// - 释放：qx_free_str_list。
+    #[no_mangle]
+    pub extern "C" fn qx_get_batch_text(
+        keys: *const *const c_char,
+        domain: *const c_char,
+        locale: *const c_char,
+        vars: *const QxBatchVars,
+    ) -> *mut *mut c_char {
+        clear_err();
+        let run = || -> Result<Vec<Option<String>>> {
+            let key_list = collect_str_list(keys)?;
+            let d = if domain.is_null() { None } else { Some(unsafe { ptr_to_str(domain) }?.to_string()) };
+            let l = if locale.is_null() { None } else { Some(unsafe { ptr_to_str(locale) }?.to_string()) };
+            let (global, per_key) = if vars.is_null() {
+                (HashMap::new(), HashMap::new())
+            } else {
+                let v = unsafe { &*vars };
+                let g = collect_vars(v.global_keys, v.global_values, v.global_count)?;
+                let mut pk: HashMap<String, HashMap<String, String>> = HashMap::new();
+                if !v.per_key.is_null() {
+                    for i in 0..v.per_key_count {
+                        let e = unsafe { &*v.per_key.add(i) };
+                        let kn = unsafe { ptr_to_str(e.key) }?.to_string();
+                        let m = collect_vars(e.keys, e.values, e.count)?;
+                        pk.insert(kn, m);
+                    }
+                }
+                (g, pk)
+            };
+            let res = super::__batch_exec(key_list, d.as_deref(), l.as_deref(), &global, &per_key, false)?;
+            // 按查询顺序产出 Vec<Option<String>>
+            Ok(res.order.iter().map(|k| res.map.get(k).cloned()).collect())
+        };
+        match run() {
+            Ok(v) => opt_str_list_to_c(v),
+            Err(e) => { set_err(&e); std::ptr::null_mut() }
+        }
+    }
+
+    /// 线程局部批量查询（需先 qx_thread_locale_enable）。返回/释放同 qx_get_batch_text。
+    #[no_mangle]
+    pub extern "C" fn qx_thread_get_batch_text(
+        keys: *const *const c_char,
+        domain: *const c_char,
+        locale: *const c_char,
+        vars: *const QxBatchVars,
+    ) -> *mut *mut c_char {
+        clear_err();
+        let run = || -> Result<Vec<Option<String>>> {
+            let key_list = collect_str_list(keys)?;
+            let d = if domain.is_null() { None } else { Some(unsafe { ptr_to_str(domain) }?.to_string()) };
+            let l = if locale.is_null() { None } else { Some(unsafe { ptr_to_str(locale) }?.to_string()) };
+            let (global, per_key) = if vars.is_null() {
+                (HashMap::new(), HashMap::new())
+            } else {
+                let v = unsafe { &*vars };
+                let g = collect_vars(v.global_keys, v.global_values, v.global_count)?;
+                let mut pk: HashMap<String, HashMap<String, String>> = HashMap::new();
+                if !v.per_key.is_null() {
+                    for i in 0..v.per_key_count {
+                        let e = unsafe { &*v.per_key.add(i) };
+                        let kn = unsafe { ptr_to_str(e.key) }?.to_string();
+                        let m = collect_vars(e.keys, e.values, e.count)?;
+                        pk.insert(kn, m);
+                    }
+                }
+                (g, pk)
+            };
+            let res = super::__batch_exec(key_list, d.as_deref(), l.as_deref(), &global, &per_key, true)?;
+            Ok(res.order.iter().map(|k| res.map.get(k).cloned()).collect())
+        };
+        match run() {
+            Ok(v) => opt_str_list_to_c(v),
+            Err(e) => { set_err(&e); std::ptr::null_mut() }
+        }
+    }
+
+    fn collect_vars(keys: *const *const c_char, values: *const *const c_char, len: usize) -> Result<HashMap<String, String>> {
+        let mut vars = HashMap::new();
+        if !keys.is_null() && !values.is_null() {
+            for i in 0..len {
+                let kp = unsafe { *keys.add(i) };
+                if kp.is_null() { continue; }
+                let ks = unsafe { ptr_to_str(kp) }?.to_string();
+                let vs = if values.is_null() { String::new() } else {
+                    let vp = unsafe { *values.add(i) };
+                    if vp.is_null() { String::new() } else { unsafe { ptr_to_str(vp) }?.to_string() }
+                };
+                vars.insert(ks, vs);
+            }
+        }
+        Ok(vars)
+    }
+
+    fn collect_str_list(list: *const *const c_char) -> Result<Vec<String>> {
+        if list.is_null() { return Err(Error::Other("null key list".into())); }
+        let mut v = Vec::new();
+        let mut i = 0;
+        loop {
+            let p = unsafe { *list.add(i) };
+            if p.is_null() { break; }
+            v.push(unsafe { ptr_to_str(p) }?.to_string());
+            i += 1;
+        }
+        Ok(v)
+    }
+
+    /// 生成 NULL 结尾串数组；None 槽位写 NULL（表示该项缺失/无翻译）。
+    fn opt_str_list_to_c(v: Vec<Option<String>>) -> *mut *mut c_char {
+        let mut ptrs: Vec<*mut c_char> = Vec::with_capacity(v.len() + 1);
+        for opt in v {
+            match opt {
+                Some(s) => match CString::new(s) {
+                    Ok(cs) => ptrs.push(cs.into_raw()),
+                    Err(_) => {
+                        for p in &ptrs { if !p.is_null() { unsafe { drop(CString::from_raw(*p)); } } }
+                        return std::ptr::null_mut();
+                    }
+                },
+                None => ptrs.push(std::ptr::null_mut()),
+            }
+        }
+        ptrs.push(std::ptr::null_mut());
+        Box::into_raw(ptrs.into_boxed_slice()) as *mut *mut c_char
     }
 
     fn str_list_to_c(v: Vec<String>) -> *mut *mut c_char {
@@ -1523,7 +2217,7 @@ pub mod ffi {
         for s in v {
             match CString::new(s) {
                 Ok(cs) => ptrs.push(cs.into_raw()),
-                Err(_) => { // 清理已分配
+                Err(_) => {
                     for p in &ptrs { unsafe { drop(CString::from_raw(*p)); } }
                     return std::ptr::null_mut();
                 }
