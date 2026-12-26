@@ -606,7 +606,6 @@ pub mod encode {
     use super::segment;
     use super::{codec, Error, Result};
     use std::collections::{HashMap, HashSet};
-    use std::path::Path;
 
     /// 解析后的统一 AST：locale(匹配键) -> key -> 段列表。
     type Ast = HashMap<String, HashMap<String, Vec<segment::Segment>>>;
